@@ -95,6 +95,7 @@ async fn namecom_update_with_base(
 
     let mut applied = Vec::with_capacity(new.len());
     for entry in new {
+        entry.validate()?;
         if let Some(existing) = old.iter().find(|r| &r.config == entry) {
             applied.push(existing.clone());
             continue;

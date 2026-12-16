@@ -37,10 +37,14 @@ async fn restart_dnsmasq() -> Result<()> {
 pub fn render_dnsmasq(entries: &[DnsmasqConfig]) -> Result<String> {
     let mut out = String::new();
     for entry in entries {
+        entry.validate()?;
         match entry.record_type.as_str() {
             "A" | "AAAA" => writeln!(out, "host-record={},{}", entry.host, entry.target)?,
             "CNAME" => writeln!(out, "cname={},{}", entry.host, entry.target)?,
-            "TXT" => writeln!(out, "txt-record={},\"{}\"", entry.host, entry.target)?,
+            "TXT" => {
+                let escaped = entry.target.replace('\\', "\\\\").replace('"', "\\\"");
+                writeln!(out, "txt-record={},\"{escaped}\"", entry.host)?;
+            }
             "PTR" => writeln!(out, "ptr-record={},{}", entry.host, entry.target)?,
             "CAA" => writeln!(out, "caa-record={},{}", entry.host, entry.target)?,
             other => bail!("Unsupported dnsmasq record type: {other}"),
@@ -136,5 +140,16 @@ mod tests {
             target: "target.internal".to_owned(),
         }];
         assert!(render_dnsmasq(&entries).is_err());
+    }
+
+    #[test]
+    fn escapes_txt_quotes_and_backslashes() {
+        let entries = vec![DnsmasqConfig {
+            record_type: DnsRecordType::parse("TXT").unwrap(),
+            host: "app.internal".to_owned(),
+            target: r#"a="b"\c"#.to_owned(),
+        }];
+        let rendered = render_dnsmasq(&entries).unwrap();
+        assert_eq!(rendered, "txt-record=app.internal,\"a=\\\"b\\\"\\\\c\"\n");
     }
 }

@@ -99,7 +99,7 @@ async fn run_docker(args: &[&str]) -> Result<String> {
 
 pub async fn ensure_network(network: &str) -> Result<()> {
     let inspect = Command::new("docker")
-        .args(["network", "inspect", network])
+        .args(["network", "inspect", "--", network])
         .output()
         .await
         .context("Failed to execute docker network inspect")?;
@@ -111,6 +111,7 @@ pub async fn ensure_network(network: &str) -> Result<()> {
             "create",
             "-o",
             "com.docker.network.bridge.enable_icc=false",
+            "--",
             network,
         ])
         .await?;
@@ -120,12 +121,12 @@ pub async fn ensure_network(network: &str) -> Result<()> {
 
 pub async fn pull_image(image: &str) -> Result<()> {
     info!(image, "Pulling image");
-    run_docker(&["pull", image]).await?;
+    run_docker(&["pull", "--", image]).await?;
     Ok(())
 }
 
 async fn inspect_image_id(image: &str) -> Option<String> {
-    run_docker(&["image", "inspect", "--format", "{{.Id}}", image])
+    run_docker(&["image", "inspect", "--format", "{{.Id}}", "--", image])
         .await
         .ok()
         .filter(|s| !s.is_empty())
@@ -142,7 +143,7 @@ async fn container_running_with_image(name: &str, image_id: &str) -> bool {
 
 pub async fn remove_container(name: &str) -> Result<()> {
     let output = Command::new("docker")
-        .args(["rm", "-f", name])
+        .args(["rm", "-f", "--", name])
         .output()
         .await
         .with_context(|| format!("Failed to execute docker rm -f {name}"))?;
@@ -168,8 +169,9 @@ pub async fn inspect_ip(
     }
 
     let net = network_mode.unwrap_or(default_network);
+    let escaped_net = net.replace('\\', "\\\\").replace('"', "\\\"");
     let fmt = format!(
-        "{{{{with index .NetworkSettings.Networks \"{net}\"}}}}{{{{.IPAddress}}}}{{{{end}}}}"
+        "{{{{with index .NetworkSettings.Networks \"{escaped_net}\"}}}}{{{{.IPAddress}}}}{{{{end}}}}"
     );
     let raw = run_docker(&["inspect", "--format", &fmt, name]).await?;
     if raw.is_empty() {

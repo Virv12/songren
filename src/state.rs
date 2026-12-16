@@ -56,6 +56,8 @@ pub fn load_global_config(base: impl AsRef<Path>) -> Result<GlobalConfig> {
     let mut cfg: GlobalConfig = toml::from_str(&raw)
         .with_context(|| format!("Failed to parse global config: {}", path.display()))?;
     cfg.resolve_dirs(base);
+    cfg.validate()
+        .with_context(|| format!("Invalid global config: {}", path.display()))?;
     Ok(cfg)
 }
 
@@ -67,9 +69,9 @@ pub fn load_desired(cfg: &GlobalConfig, service: &str) -> Result<Option<ServiceC
     };
     let parsed: ServiceConfig = toml::from_str(&raw)
         .with_context(|| format!("Failed to parse desired config: {}", path.display()))?;
-    for name in parsed.containers.keys().chain(parsed.git.keys()) {
-        validate_service_name(name)?;
-    }
+    parsed
+        .validate()
+        .with_context(|| format!("Invalid desired config: {}", path.display()))?;
     Ok(Some(parsed))
 }
 

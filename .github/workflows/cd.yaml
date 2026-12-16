@@ -52,13 +52,15 @@ jobs:
             dpkg-scanpackages --multiversion . > Packages
             gzip -k -f Packages
             apt-ftparchive release . > Release
-            if [ -n "$GPG_PRIVATE_KEY" ]; then
-              printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
-              KEY_ID=$(gpg --list-secret-keys --with-colons | awk -F: '/^sec:/ {print $5; exit}')
-              gpg --batch --yes --armor --export "$KEY_ID" > songren.gpg
-              printf '%s\n' "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --armor --detach-sign -o Release.gpg Release
-              printf '%s\n' "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --clearsign -o InRelease Release
+            if [ -z "$GPG_PRIVATE_KEY" ]; then
+              echo "Error: GPG_PRIVATE_KEY secret is not set" >&2
+              exit 1
             fi
+            printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+            KEY_ID=$(gpg --list-secret-keys --with-colons | awk -F: '/^sec:/ {print $5; exit}')
+            gpg --batch --yes --armor --export "$KEY_ID" > songren.gpg
+            printf '%s\n' "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --armor --detach-sign -o Release.gpg Release
+            printf '%s\n' "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --clearsign -o InRelease Release
           )
 
       - name: Setup Pages

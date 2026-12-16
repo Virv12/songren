@@ -1,6 +1,11 @@
-use std::{collections::BTreeMap, fmt, net::IpAddr, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    path::{Component, Path, PathBuf},
+};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
 
 /// Validate that a service name is safe for filesystem paths, Docker container
@@ -155,6 +160,189 @@ pub struct ServiceConfig {
     pub namecom: Vec<NamecomConfig>,
 }
 
+fn ensure_token(field: &str, v: &str) -> Result<()> {
+    ensure!(
+        !v.is_empty()
+            && !v.starts_with('-')
+            && !v.chars().any(|c| c.is_whitespace() || c.is_control()),
+        "Invalid {field}: '{v}'"
+    );
+    Ok(())
+}
+
+fn is_valid_git_repo(repo: &str) -> bool {
+    if ["https://", "http://", "ssh://", "git://"]
+        .iter()
+        .any(|s| repo.starts_with(s))
+    {
+        return true;
+    }
+    matches!(
+        repo.split_once(':').and_then(|(uh, p)| uh.split_once('@').map(|(u, h)| (uh, u, h, p))),
+        Some((uh, u, h, p))
+            if !u.is_empty() && !h.is_empty() && !p.is_empty()
+                && !p.starts_with(':') && !u.starts_with('-') && !h.starts_with('-') && !uh.contains('/')
+    )
+}
+
+fn validate_git_path(path: &Path) -> Result<()> {
+    const PROTECTED: &[&str] = &[
+        "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/run", "/sbin",
+        "/sys", "/usr",
+    ];
+    const PROTECTED_EXACT: &[&str] = &["/", "/home", "/opt", "/srv", "/tmp", "/var"];
+
+    ensure!(
+        path.is_absolute(),
+        "git.path must be absolute: {}",
+        path.display()
+    );
+    ensure!(
+        !path.components().any(|c| matches!(c, Component::ParentDir)),
+        "git.path cannot contain '..'"
+    );
+    ensure!(
+        !path
+            .to_str()
+            .is_some_and(|s| s.chars().any(char::is_control)),
+        "git.path contains control chars"
+    );
+    ensure!(
+        !PROTECTED_EXACT.iter().any(|p| path == Path::new(p))
+            && !PROTECTED.iter().any(|p| path.starts_with(p)),
+        "git.path points to protected directory: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+impl ContainerConfig {
+    pub fn validate(&self, name: &str) -> Result<()> {
+        ensure_token(&format!("containers.{name}.image"), &self.image)?;
+        ensure_token(&format!("containers.{name}.restart"), &self.restart)?;
+        if let Some(net) = &self.network_mode {
+            ensure_token(&format!("containers.{name}.network_mode"), net)?;
+        }
+        Ok(())
+    }
+}
+
+impl GitConfig {
+    pub fn validate(&self, name: &str) -> Result<()> {
+        ensure_token(&format!("git.{name}.repo"), &self.repo)?;
+        ensure!(
+            is_valid_git_repo(&self.repo),
+            "Invalid git.{name}.repo URL: '{}'",
+            self.repo
+        );
+        if let Some(branch) = &self.branch {
+            ensure_token(&format!("git.{name}.branch"), branch)?;
+            ensure!(
+                !branch.contains(".."),
+                "git.{name}.branch cannot contain '..'"
+            );
+        }
+        if let Some(path) = &self.path {
+            validate_git_path(path)?;
+        }
+        Ok(())
+    }
+}
+
+impl DnsmasqConfig {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.host.is_empty()
+                && !self
+                    .host
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ',' | '"')),
+            "Invalid dnsmasq.host: '{}'",
+            self.host
+        );
+        ensure!(
+            !self.target.is_empty() && !self.target.chars().any(char::is_control),
+            "Invalid dnsmasq.target"
+        );
+        match self.record_type.as_str() {
+            "A" => {
+                self.target
+                    .parse::<Ipv4Addr>()
+                    .map_err(|_| anyhow::anyhow!("Invalid IPv4: '{}'", self.target))?;
+            }
+            "AAAA" => {
+                self.target
+                    .parse::<Ipv6Addr>()
+                    .map_err(|_| anyhow::anyhow!("Invalid IPv6: '{}'", self.target))?;
+            }
+            "TXT" => {}
+            "CAA" => ensure!(
+                !self.target.chars().any(|c| c.is_whitespace() || c == '"'),
+                "Invalid CAA target"
+            ),
+            "CNAME" | "PTR" => ensure!(
+                !self
+                    .target
+                    .chars()
+                    .any(|c| c.is_whitespace() || matches!(c, ',' | '"')),
+                "Invalid dnsmasq.target"
+            ),
+            other => bail!("Unsupported dnsmasq record type: {other}"),
+        }
+        Ok(())
+    }
+}
+
+impl NamecomConfig {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.domain.is_empty()
+                && !self.domain.starts_with(['.', '-'])
+                && !self.domain.ends_with(['.', '-'])
+                && !self.domain.contains("..")
+                && self
+                    .domain
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.')),
+            "Invalid namecom.domain: '{}'",
+            self.domain
+        );
+        ensure!(
+            !self
+                .host
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#')),
+            "Invalid namecom.host: '{}'",
+            self.host
+        );
+        ensure!(
+            !self.answer.is_empty() && !self.answer.chars().any(char::is_control),
+            "Invalid namecom.answer"
+        );
+        Ok(())
+    }
+}
+
+impl ServiceConfig {
+    pub fn validate(&self) -> Result<()> {
+        for (name, c) in &self.containers {
+            validate_service_name(name)?;
+            c.validate(name)?;
+        }
+        for (name, g) in &self.git {
+            validate_service_name(name)?;
+            g.validate(name)?;
+        }
+        for d in &self.dnsmasq {
+            d.validate()?;
+        }
+        for n in &self.namecom {
+            n.validate()?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Eq, PartialEq, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
 pub enum Slot {
@@ -235,6 +423,17 @@ impl GlobalConfig {
 
     pub fn applied_path(&self, service: &str) -> PathBuf {
         self.state_dir.join(format!("{service}.toml"))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure_token("docker_network", &self.docker_network)?;
+        if let Some(token) = &self.auth_token {
+            ensure!(
+                !token.is_empty() && !token.chars().any(char::is_control),
+                "Invalid auth_token"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -436,5 +635,132 @@ token = "tok"
         assert_eq!(custom.listen_on, "0.0.0.0:9000");
         assert_eq!(custom.auth_token.as_deref(), Some("secret"));
         assert_eq!(custom.namecom.as_ref().unwrap().username, "user");
+        assert!(custom.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_unsafe_config_values() {
+        let mut global: GlobalConfig = toml::from_str(r#"listen_on = "127.0.0.1:8000""#).unwrap();
+        assert!(global.validate().is_ok());
+        global.auth_token = Some(String::new());
+        assert!(global.validate().is_err());
+        global.auth_token = Some("bad\ntoken".to_owned());
+        assert!(global.validate().is_err());
+        global.auth_token = None;
+        global.docker_network = "--bad".to_owned();
+        assert!(global.validate().is_err());
+
+        let valid_git = GitConfig {
+            repo: "https://github.com/example/site.git".to_owned(),
+            branch: Some("main".to_owned()),
+            path: Some(PathBuf::from("/var/www/site")),
+        };
+        assert!(valid_git.validate("site").is_ok());
+
+        let mut scp_git = valid_git.clone();
+        scp_git.repo = "git@github.com:example/site.git".to_owned();
+        assert!(scp_git.validate("site").is_ok());
+
+        for bad_repo in [
+            "--upload-pack=id",
+            "ext::sh -c id",
+            "git@github.com::evil",
+            "file:///etc/passwd",
+            "https://example.com/a b.git",
+        ] {
+            let mut g = valid_git.clone();
+            g.repo = bad_repo.to_owned();
+            assert!(g.validate("site").is_err(), "{bad_repo} should fail");
+        }
+
+        for bad_path in [
+            "relative/path",
+            "/",
+            "/etc",
+            "/etc/nginx",
+            "/var",
+            "/var/www/../etc",
+        ] {
+            let mut g = valid_git.clone();
+            g.path = Some(PathBuf::from(bad_path));
+            assert!(g.validate("site").is_err(), "{bad_path} should fail");
+        }
+
+        let mut bad_branch = valid_git.clone();
+        bad_branch.branch = Some("--flag".to_owned());
+        assert!(bad_branch.validate("site").is_err());
+
+        let bad_dns = DnsmasqConfig {
+            record_type: DnsRecordType::parse("A").unwrap(),
+            host: "app.internal\ndhcp-script=/bin/sh".to_owned(),
+            target: "192.168.1.10".to_owned(),
+        };
+        assert!(bad_dns.validate().is_err());
+
+        let bad_ip = DnsmasqConfig {
+            record_type: DnsRecordType::parse("A").unwrap(),
+            host: "app.internal".to_owned(),
+            target: "not-an-ip".to_owned(),
+        };
+        assert!(bad_ip.validate().is_err());
+
+        let valid_caa = DnsmasqConfig {
+            record_type: DnsRecordType::parse("CAA").unwrap(),
+            host: "example.com".to_owned(),
+            target: "0,issue,letsencrypt.org".to_owned(),
+        };
+        assert!(valid_caa.validate().is_ok());
+
+        let valid_txt_with_quotes = DnsmasqConfig {
+            record_type: DnsRecordType::parse("TXT").unwrap(),
+            host: "app.internal".to_owned(),
+            target: "v=\"1\"".to_owned(),
+        };
+        assert!(valid_txt_with_quotes.validate().is_ok());
+
+        let bad_txt = DnsmasqConfig {
+            record_type: DnsRecordType::parse("TXT").unwrap(),
+            host: "app.internal".to_owned(),
+            target: "v=1\nconf-file=/etc/evil".to_owned(),
+        };
+        assert!(bad_txt.validate().is_err());
+
+        let bad_namecom = NamecomConfig {
+            record_type: DnsRecordType::parse("A").unwrap(),
+            domain: "example.com/../../other".to_owned(),
+            host: "app".to_owned(),
+            answer: "1.2.3.4".to_owned(),
+        };
+        assert!(bad_namecom.validate().is_err());
+
+        let bad_container = ContainerConfig {
+            image: "--privileged".to_owned(),
+            environment: Default::default(),
+            volumes: Vec::new(),
+            ports: Vec::new(),
+            command: Vec::new(),
+            entrypoint: Vec::new(),
+            restart: "unless-stopped".to_owned(),
+            labels: Default::default(),
+            user: None,
+            working_dir: None,
+            network_mode: None,
+            read_only: false,
+            tty: false,
+            stop_signal: None,
+            stop_first: true,
+            readiness_timeout_secs: 120,
+        };
+        assert!(bad_container.validate("web").is_err());
+
+        let mut container_net = bad_container.clone();
+        container_net.image = "nginx:alpine".to_owned();
+        container_net.network_mode = Some("container:vpn".to_owned());
+        assert!(container_net.validate("web").is_ok());
+
+        let mut bad_net = bad_container;
+        bad_net.image = "nginx:alpine".to_owned();
+        bad_net.network_mode = Some("--bad".to_owned());
+        assert!(bad_net.validate("web").is_err());
     }
 }

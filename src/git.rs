@@ -70,11 +70,14 @@ async fn sync_single_repo(repo_dir: &Path, work_tree: &Path, git: &GitConfig) ->
         "Fetching and checking out static files"
     );
     run_git(&[
+        "-c",
+        "protocol.ext.allow=never",
         "--git-dir",
         repo_str,
         "fetch",
         "--depth",
         "1",
+        "--",
         &git.repo,
         target,
     ])
